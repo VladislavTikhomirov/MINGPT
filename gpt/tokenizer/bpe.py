@@ -1,4 +1,15 @@
-"""Byte-level BPE, from scratch. No external libraries beyond Python stdlib."""
+"""Byte-level BPE, from scratch. No external libraries beyond Python stdlib.
+
+Supports *reserved special tokens* that are never split or merged. Special
+tokens get ids at the top of the vocab range:
+
+    ids 0..255                           -> raw bytes
+    ids 256..(256 + n_merges - 1)        -> BPE merges
+    ids (vocab_size - n_specials)..(vocab_size - 1)  -> special tokens
+
+At encode time, text is first sliced on special-token boundaries; each
+non-special segment is then BPE-encoded normally.
+"""
 import json
 import re
 from collections import Counter
@@ -36,17 +47,45 @@ def _merge_word(word: tuple, pair: tuple, new_id: int) -> tuple:
     return tuple(out)
 
 
-def train(text: str, vocab_size: int) -> tuple[dict[int, bytes], list[tuple[int, int]]]:
-    """Learn BPE merges until vocab reaches `vocab_size` (must be >= 256)."""
+def _make_special_re(special_tokens: list[str] | None) -> re.Pattern | None:
+    if not special_tokens:
+        return None
+    # Longest first so <|persona|> wins over <|
+    escaped = sorted(map(re.escape, special_tokens), key=len, reverse=True)
+    return re.compile("|".join(escaped))
+
+
+def train(text: str, vocab_size: int,
+          special_tokens: list[str] | None = None
+          ) -> tuple[dict[int, bytes], list[tuple[int, int]]]:
+    """Learn BPE merges until vocab reaches `vocab_size` (>= 256).
+
+    `special_tokens`, if given, are excised from the training corpus before BPE
+    training so they never participate in a merge. Their ids are assigned at the
+    *end* of the vocab range by the tokenizer; this function only returns the
+    (vocab, merges) for the BPE part.
+    """
     assert vocab_size >= 256
-    words = _pretokenize(text)
+    n_special = len(special_tokens) if special_tokens else 0
+    bpe_vocab_size = vocab_size - n_special
+    assert bpe_vocab_size >= 256, "vocab_size too small for the number of special tokens"
+
+    special_re = _make_special_re(special_tokens)
+    if special_re is None:
+        segments = [text]
+    else:
+        segments = special_re.split(text)
+
+    words: list[bytes] = []
+    for seg in segments:
+        words.extend(_pretokenize(seg))
     word_counts: Counter = Counter(tuple(w) for w in words)
 
     vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
     merges: list[tuple[int, int]] = []
     next_id = 256
 
-    while next_id < vocab_size:
+    while next_id < bpe_vocab_size:
         pair_counts = _get_pair_counts(word_counts)
         if not pair_counts:
             break
@@ -65,16 +104,30 @@ def train(text: str, vocab_size: int) -> tuple[dict[int, bytes], list[tuple[int,
 
 
 class BPETokenizer:
-    def __init__(self, vocab: dict[int, bytes], merges: list[tuple[int, int]]):
-        self.vocab = vocab
+    def __init__(self, vocab: dict[int, bytes], merges: list[tuple[int, int]],
+                 special_tokens: list[str] | None = None):
+        self.vocab = dict(vocab)
         self.merges = merges
         self.merge_rank = {pair: i for i, pair in enumerate(merges)}
+
+        # Assign special ids at the top of the range.
+        specials = list(special_tokens or [])
+        base_size = len(vocab)  # = 256 + n_merges
+        self.special_to_id: dict[str, int] = {}
+        self.id_to_special: dict[int, str] = {}
+        for i, tok in enumerate(specials):
+            new_id = base_size + i
+            self.special_to_id[tok] = new_id
+            self.id_to_special[new_id] = tok
+            # Store the raw utf-8 bytes so decode can round-trip via bytes-join too.
+            self.vocab[new_id] = tok.encode("utf-8")
+        self.special_re = _make_special_re(specials)
 
     @property
     def vocab_size(self) -> int:
         return len(self.vocab)
 
-    def encode(self, text: str) -> list[int]:
+    def _encode_bpe(self, text: str) -> list[int]:
         ids: list[int] = []
         for word_bytes in _pretokenize(text):
             seq = list(word_bytes)
@@ -92,18 +145,38 @@ class BPETokenizer:
             ids.extend(seq)
         return ids
 
+    def encode(self, text: str) -> list[int]:
+        if self.special_re is None:
+            return self._encode_bpe(text)
+        out: list[int] = []
+        pos = 0
+        for m in self.special_re.finditer(text):
+            if m.start() > pos:
+                out.extend(self._encode_bpe(text[pos:m.start()]))
+            out.append(self.special_to_id[m.group(0)])
+            pos = m.end()
+        if pos < len(text):
+            out.extend(self._encode_bpe(text[pos:]))
+        return out
+
     def decode(self, ids: list[int]) -> str:
         return b"".join(self.vocab[i] for i in ids).decode("utf-8", errors="replace")
 
     def save(self, dir_: str | Path):
         dir_ = Path(dir_)
         dir_.mkdir(parents=True, exist_ok=True)
-        # vocab as {id: base64-ish latin-1 string}; keep raw-bytes safe by hex-encoding
-        vocab_out = {str(i): b.hex() for i, b in self.vocab.items()}
+        # Only save the BPE part of vocab (0..base_size-1); specials are reconstructed
+        # from special_tokens.json.
+        n_special = len(self.special_to_id)
+        base_size = len(self.vocab) - n_special
+        vocab_out = {str(i): self.vocab[i].hex() for i in range(base_size)}
         (dir_ / "vocab.json").write_text(json.dumps(vocab_out))
         with (dir_ / "merges.txt").open("w") as f:
             for a, b in self.merges:
                 f.write(f"{a} {b}\n")
+        # Preserve special-token order (id order).
+        specials = [self.id_to_special[base_size + i] for i in range(n_special)]
+        (dir_ / "special_tokens.json").write_text(json.dumps(specials))
 
     @classmethod
     def load(cls, dir_: str | Path) -> "BPETokenizer":
@@ -114,4 +187,6 @@ class BPETokenizer:
         for line in (dir_ / "merges.txt").read_text().splitlines():
             a, b = line.split()
             merges.append((int(a), int(b)))
-        return cls(vocab, merges)
+        specials_path = dir_ / "special_tokens.json"
+        specials = json.loads(specials_path.read_text()) if specials_path.exists() else []
+        return cls(vocab, merges, special_tokens=specials)

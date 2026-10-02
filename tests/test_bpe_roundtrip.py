@@ -51,3 +51,31 @@ def test_save_load(tmp_path):
     ids_b = loaded.encode("hello there world")
     assert ids_a == ids_b
     assert loaded.decode(ids_b) == "hello there world"
+
+
+def test_special_tokens_roundtrip(tmp_path):
+    specials = ["<|persona|>", "<|dialogue|>", "<|u|>", "<|b|>", "<|end|>", "<MEM>"]
+    text = ("<|persona|>\nI love pizza.\n<|dialogue|>\n"
+            "<|u|> hi there\n<|b|> hey<MEM>\n<|end|>\n") * 30
+    vocab, merges = train(text, 400, special_tokens=specials)
+    tok = BPETokenizer(vocab, merges, special_tokens=specials)
+    # BPE may terminate early when the corpus runs out of mergeable pairs.
+    assert tok.vocab_size <= 400
+    assert tok.vocab_size == len(vocab) + len(specials)
+    # special ids sit contiguously at the top of the range
+    for i, s in enumerate(specials):
+        assert tok.special_to_id[s] == len(vocab) + i
+
+    probe = "<|persona|>\nMy dog is Rex.<MEM>\n<|end|>"
+    ids = tok.encode(probe)
+    # each special appears exactly once as a single id
+    special_ids = set(tok.special_to_id.values())
+    n_specials_seen = sum(1 for i in ids if i in special_ids)
+    assert n_specials_seen == 3
+    assert tok.decode(ids) == probe
+
+    # persist and reload
+    tok.save(tmp_path)
+    loaded = BPETokenizer.load(tmp_path)
+    assert loaded.encode(probe) == ids
+    assert loaded.decode(ids) == probe

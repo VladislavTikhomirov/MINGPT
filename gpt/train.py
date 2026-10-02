@@ -53,8 +53,9 @@ def clip_grads_(grads, max_norm: float):
     return n
 
 
-def ensure_tokenizer_and_data(corpus_path: Path, out_stem: Path, vocab_size: int) -> BPETokenizer:
-    tok_dir = out_stem.parent / "bpe"
+def ensure_tokenizer_and_data(corpus_path: Path, out_stem: Path, vocab_size: int,
+                              tokenizer_dir: Path | None = None) -> BPETokenizer:
+    tok_dir = tokenizer_dir if tokenizer_dir is not None else out_stem.parent / "bpe"
     if (tok_dir / "vocab.json").exists() and (tok_dir / "merges.txt").exists():
         tok = BPETokenizer.load(tok_dir)
     else:
@@ -76,6 +77,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", default="data/tiny_shakespeare.txt")
     ap.add_argument("--data-stem", default="data/shakespeare")
+    ap.add_argument("--tokenizer-dir", default=None,
+                    help="use an existing tokenizer directory (skip BPE training)")
+    ap.add_argument("--sample-prompt", default="\n",
+                    help="prompt for periodic samples during training")
     ap.add_argument("--run-dir", default=None, help="defaults to runs/<timestamp>")
     ap.add_argument("--vocab-size", type=int, default=1024)
     ap.add_argument("--overfit", action="store_true", help="overfit a single batch (sanity)")
@@ -92,7 +97,9 @@ def main():
     if not corpus.exists() and corpus.name == "tiny_shakespeare.txt":
         ensure_tiny_shakespeare(corpus)
 
-    tok = ensure_tokenizer_and_data(corpus, Path(args.data_stem), args.vocab_size)
+    tokenizer_dir = Path(args.tokenizer_dir) if args.tokenizer_dir else None
+    tok = ensure_tokenizer_and_data(corpus, Path(args.data_stem), args.vocab_size,
+                                     tokenizer_dir=tokenizer_dir)
 
     cfg = GPTConfig(vocab_size=tok.vocab_size)
     if args.max_steps is not None: cfg.max_steps = args.max_steps
@@ -153,7 +160,7 @@ def main():
             logger.log(step=step, train_loss="", val_loss=vl, grad_norm="", lr="")
 
         if not args.overfit and step > 0 and step % cfg.sample_interval == 0:
-            prompt = "\n"
+            prompt = args.sample_prompt
             ids = generate(params, cfg, tok.encode(prompt), n_new=cfg.sample_tokens,
                            temperature=1.0, top_k=40)
             text = tok.decode(ids)

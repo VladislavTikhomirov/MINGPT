@@ -23,6 +23,21 @@ def prepare(corpus_path: str | Path, tokenizer: BPETokenizer,
     return train, val
 
 
+def prepare_split(train_path: str | Path, val_path: str | Path,
+                  tokenizer: BPETokenizer, out_path: str | Path):
+    """Tokenize an already-split corpus (separate train + val files)."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    train_text = Path(train_path).read_text(encoding="utf-8")
+    val_text = Path(val_path).read_text(encoding="utf-8")
+    train = np.asarray(tokenizer.encode(train_text), dtype=np.int32)
+    val = np.asarray(tokenizer.encode(val_text), dtype=np.int32)
+    np.save(out_path.with_suffix(".train.npy"), train)
+    np.save(out_path.with_suffix(".val.npy"), val)
+    print(f"tokens: train={len(train):,}, val={len(val):,}")
+    return train, val
+
+
 class BatchLoader:
     def __init__(self, arr_path_stem: str | Path, ctx: int, batch_size: int, seed: int = 0):
         stem = Path(arr_path_stem)
