@@ -25,21 +25,29 @@ from gpt.nn.linear import linear_backward, linear_forward
 from gpt.nn.ops import cross_entropy, cross_entropy_backward
 
 
-def init_slow_params(config: GPTConfig, seed: int = 0) -> dict:
-    """Just the new slow-pathway params. Merge with base params to get the full dict."""
+def init_slow_params(config: GPTConfig, seed: int = 0, inner_mult: int = 1) -> dict:
+    """Just the new slow-pathway params. Merge with base params to get the full dict.
+
+    inner_mult scales the cross-attention inner dimension (D_inner = inner_mult * d_model).
+    Setting inner_mult > 1 makes the adapter wider without touching the base model.
+    """
     rng = np.random.default_rng(seed)
     d = config.d_model
+    d_inner = inner_mult * d
+    assert d_inner % config.n_head == 0, (
+        f"d_inner={d_inner} not divisible by n_head={config.n_head}"
+    )
     p: dict[str, np.ndarray] = {}
     for i in range(config.n_layer):
         pre = f"blocks.{i}."
         p[pre + "ln_slow.gamma"] = np.ones((d,), dtype=np.float32)
         p[pre + "ln_slow.beta"] = np.zeros((d,), dtype=np.float32)
-        p[pre + "cross.q.W"] = rng.normal(0.0, 0.02, size=(d, d)).astype(np.float32)
-        p[pre + "cross.q.b"] = np.zeros((d,), dtype=np.float32)
-        p[pre + "cross.kv.W"] = rng.normal(0.0, 0.02, size=(d, 2 * d)).astype(np.float32)
-        p[pre + "cross.kv.b"] = np.zeros((2 * d,), dtype=np.float32)
+        p[pre + "cross.q.W"] = rng.normal(0.0, 0.02, size=(d, d_inner)).astype(np.float32)
+        p[pre + "cross.q.b"] = np.zeros((d_inner,), dtype=np.float32)
+        p[pre + "cross.kv.W"] = rng.normal(0.0, 0.02, size=(d, 2 * d_inner)).astype(np.float32)
+        p[pre + "cross.kv.b"] = np.zeros((2 * d_inner,), dtype=np.float32)
         # Zero-init output projection so an empty graph => identity behaviour.
-        p[pre + "cross.o.W"] = np.zeros((d, d), dtype=np.float32)
+        p[pre + "cross.o.W"] = np.zeros((d_inner, d), dtype=np.float32)
         p[pre + "cross.o.b"] = np.zeros((d,), dtype=np.float32)
     return p
 

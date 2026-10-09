@@ -146,6 +146,9 @@ def main():
     ap.add_argument("--eval-batches", type=int, default=20)
     ap.add_argument("--checkpoint-interval", type=int, default=500)
     ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--adapter-mult", type=int, default=1,
+                    help="width multiplier for the slow-pathway cross-attention. "
+                    "Larger = more adapter capacity. inner_dim = adapter_mult * d_model.")
     ap.add_argument("--freeze-base", action="store_true",
                     help="DIAGNOSTIC: freeze everything except the slow-pathway adapter. "
                     "no_ctx val then equals the base model's val loss exactly, so any gap "
@@ -182,7 +185,8 @@ def main():
     print(f"graph: {graph.n_nodes:,} nodes, {int(graph.adj.sum() // 2):,} edges")
     graph.save(run_dir / "graph_init")
 
-    slow = init_slow_params(cfg, seed=args.seed)
+    slow = init_slow_params(cfg, seed=args.seed, inner_mult=args.adapter_mult)
+    print(f"adapter inner_dim = {args.adapter_mult * cfg.d_model} (mult={args.adapter_mult})")
     params = dict(base_params); params.update(slow)
     print(f"n_params (mem model): {sum(v.size for v in params.values()):,}")
 
