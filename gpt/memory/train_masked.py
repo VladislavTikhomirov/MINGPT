@@ -39,6 +39,7 @@ from gpt.optim.adamw import AdamW
 from gpt.tokenizer.bpe import BPETokenizer
 from gpt.train import clip_grads_, lr_schedule
 from gpt.viz.logger import RunLogger
+from gpt.viz.memory_controls import quick_controls
 
 
 class MaskedLoader:
@@ -46,12 +47,14 @@ class MaskedLoader:
     each row of x should attend to via cross-attention."""
 
     def __init__(self, jsonl_train: Path, jsonl_val: Path, graph: KnowledgeGraph,
-                 ctx: int, batch_size: int, k_context: int, seed: int = 0):
+                 ctx: int, batch_size: int, k_context: int, seed: int = 0,
+                 permute_facts: bool = False):
         self.ctx = ctx
         self.batch_size = batch_size
         self.k_context = k_context
         self.graph = graph
         self.rng = np.random.default_rng(seed)
+        self.permute_facts = permute_facts
         self.train = self._load(jsonl_train)
         self.val = self._load(jsonl_val)
         assert len(self.train) > 0, f"no train dialogues in {jsonl_train}"
@@ -83,6 +86,10 @@ class MaskedLoader:
     def _pack_context_ids(self, facts: list[str]) -> list[int]:
         """Return K node ids. Skip unresolvable facts; if <K resolved, repeat
         the last one. If none resolved, return -1 sentinel (caller uses zeros)."""
+        if self.permute_facts and len(facts) > 1:
+            idx = list(range(len(facts)))
+            self.rng.shuffle(idx)
+            facts = [facts[i] for i in idx]
         resolved = []
         for f in facts:
             nid = self.graph.id_of(f)
@@ -146,6 +153,10 @@ def main():
     ap.add_argument("--eval-batches", type=int, default=20)
     ap.add_argument("--checkpoint-interval", type=int, default=500)
     ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--drop-p", type=float, default=0.0,
+                    help="dropout on attention + residuals (training only)")
+    ap.add_argument("--permute-facts", action="store_true",
+                    help="shuffle persona facts order each batch (data aug)")
     ap.add_argument("--adapter-mult", type=int, default=1,
                     help="width multiplier for the slow-pathway cross-attention. "
                     "Larger = more adapter capacity. inner_dim = adapter_mult * d_model.")
@@ -153,6 +164,9 @@ def main():
                     help="DIAGNOSTIC: freeze everything except the slow-pathway adapter. "
                     "no_ctx val then equals the base model's val loss exactly, so any gap "
                     "between mem and no_ctx is unambiguously the adapter's contribution.")
+    ap.add_argument("--no-eval-controls", action="store_true",
+                    help="skip the shuffled/zero-context controls at eval time "
+                    "(they cost two extra forward passes per eval batch)")
     ap.add_argument("--max-nodes", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
@@ -177,6 +191,7 @@ def main():
     cfg.checkpoint_interval = args.checkpoint_interval
     cfg.grad_clip = args.grad_clip
     cfg.seed = args.seed
+    cfg.drop_p = args.drop_p
     print(f"config: {cfg}")
     (run_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
 
@@ -193,7 +208,8 @@ def main():
     loader = MaskedLoader(Path(args.data_dir) / "train.jsonl",
                           Path(args.data_dir) / "val.jsonl",
                           graph, ctx=train_ctx, batch_size=cfg.batch_size,
-                          k_context=args.k_context, seed=cfg.seed)
+                          k_context=args.k_context, seed=cfg.seed,
+                          permute_facts=args.permute_facts)
 
     if args.ewc_lambda > 0 and args.fisher_batches > 0:
         print(f"computing empirical Fisher ({args.fisher_batches} batches) ...")
@@ -218,12 +234,14 @@ def main():
         optimizer = AdamW(params, lr=cfg.lr, betas=(cfg.beta1, cfg.beta2),
                           eps=cfg.eps, weight_decay=cfg.weight_decay)
 
+    drop_rng = np.random.default_rng(cfg.seed + 1)
     t_last = time.time()
     for step in range(cfg.max_steps + 1):
         x, y, ctx_ids = loader.get_batch("train")
         context = build_context(graph, ctx_ids)
         _, lm_loss, cache = mem_gpt_forward(x, params, cfg,
-                                             graph_context=context, targets=y)
+                                             graph_context=context, targets=y,
+                                             drop_p=cfg.drop_p, rng=drop_rng)
         grads, _ = mem_gpt_backward(cache, params, cfg)
 
         if F is not None:
@@ -251,20 +269,38 @@ def main():
         if step > 0 and step % cfg.eval_interval == 0:
             # Two-fold eval: WITH persona context (the "does memory help" number)
             #                and WITHOUT context (the "did the model regress on base LM" number)
-            vs_mem, vs_none = [], []
+            # Controls (unless --no-eval-controls): the same batches with another
+            # dialogue's facts (shuffled) and with K zero vectors. A lift that
+            # survives shuffling is content-free, not memory use.
+            vs_mem, vs_none, vs_shuf, vs_zero = [], [], [], []
             for _ in range(cfg.eval_batches):
                 xv, yv, ci = loader.get_batch("val")
-                cv = build_context(graph, ci)
-                empty = np.zeros((cv.shape[0], 0, cv.shape[2]), dtype=cv.dtype)
-                _, m, _ = mem_gpt_forward(xv, params, cfg, graph_context=cv, targets=yv)
-                _, n, _ = mem_gpt_forward(xv, params, cfg, graph_context=empty, targets=yv)
-                vs_mem.append(float(m)); vs_none.append(float(n))
+                if args.no_eval_controls:
+                    cv = build_context(graph, ci)
+                    empty = np.zeros((cv.shape[0], 0, cv.shape[2]), dtype=cv.dtype)
+                    _, m, _ = mem_gpt_forward(xv, params, cfg, graph_context=cv, targets=yv)
+                    _, n, _ = mem_gpt_forward(xv, params, cfg, graph_context=empty, targets=yv)
+                    vs_mem.append(float(m)); vs_none.append(float(n))
+                else:
+                    qc = quick_controls(params, cfg, graph, xv, yv, ci)
+                    vs_mem.append(qc["true"]); vs_none.append(qc["empty"])
+                    vs_shuf.append(qc["shuffled"]); vs_zero.append(qc["zeros"])
             vm, vn = sum(vs_mem)/len(vs_mem), sum(vs_none)/len(vs_none)
             print(f"          val_loss  mem={vm:.4f}  no-ctx={vn:.4f}  lift={vn-vm:+.4f}")
             logger.log(step=step, train_loss="", val_loss=vm, grad_norm="", lr="")
             # Also drop the no-context number into a second CSV column so we can plot both.
             with (run_dir / "val_split.csv").open("a") as f:
                 f.write(f"{step},{vm:.6f},{vn:.6f}\n")
+            if vs_shuf:
+                vsh, vz = sum(vs_shuf)/len(vs_shuf), sum(vs_zero)/len(vs_zero)
+                print(f"          controls  shuffled={vsh:.4f}  zeros={vz:.4f}  "
+                      f"content-specific lift={vsh-vm:+.4f}  content-free lift={vn-vz:+.4f}")
+                ctrl_path = run_dir / "val_controls.csv"
+                new_file = not ctrl_path.exists()
+                with ctrl_path.open("a") as f:
+                    if new_file:
+                        f.write("step,true,shuffled,zeros,empty\n")
+                    f.write(f"{step},{vm:.6f},{vsh:.6f},{vz:.6f},{vn:.6f}\n")
 
         if step > 0 and step % cfg.checkpoint_interval == 0:
             ckpt = run_dir / f"ckpt_{step:06d}.npz"
