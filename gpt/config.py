@@ -12,6 +12,7 @@ class GPTConfig:
     batch_size: int = 32
     lr: float = 3e-4
     weight_decay: float = 0.1
+    drop_p: float = 0.0  # applied to attention + residual outputs during training
     beta1: float = 0.9
     beta2: float = 0.95
     eps: float = 1e-8

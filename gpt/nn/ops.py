@@ -42,3 +42,23 @@ def cross_entropy_backward(logits, targets):
     p = softmax(logits, axis=-1)
     p[np.arange(N), targets] -= 1.0
     return p / N
+
+
+def dropout_forward(x, p, rng):
+    """Inverted dropout. If rng is None or p<=0, no-op (returns x, mask=None).
+    Otherwise samples a boolean mask with keep-prob (1-p), scales survivors
+    by 1/(1-p) so expected magnitude is unchanged, and returns the SCALED mask
+    (same dtype as x) in the cache so backward just multiplies by it.
+    """
+    if rng is None or p <= 0.0:
+        return x, None
+    keep_prob = 1.0 - p
+    # mask is 1/keep_prob where kept, 0 where dropped
+    mask = (rng.random(x.shape) < keep_prob).astype(x.dtype) / keep_prob
+    return x * mask, mask
+
+
+def dropout_backward(dout, mask):
+    if mask is None:
+        return dout
+    return dout * mask

@@ -52,8 +52,13 @@ def init_slow_params(config: GPTConfig, seed: int = 0, inner_mult: int = 1) -> d
     return p
 
 
-def mem_gpt_forward(ids, params, config: GPTConfig, graph_context, targets=None):
-    """Same signature as gpt_forward + `graph_context: (B, K, D) or (K, D) or None`."""
+def mem_gpt_forward(ids, params, config: GPTConfig, graph_context, targets=None,
+                    drop_p=0.0, rng=None):
+    """Same signature as gpt_forward + `graph_context: (B, K, D) or (K, D) or None`.
+
+    drop_p + rng are forwarded to every dual-pathway block for training-time
+    dropout on the self-attn, cross-attn, and ffn residual outputs.
+    """
     B, T = ids.shape
     assert T <= config.ctx
 
@@ -70,7 +75,8 @@ def mem_gpt_forward(ids, params, config: GPTConfig, graph_context, targets=None)
     block_caches = []
     dctxs: list[np.ndarray] = []  # will collect per-block grads on context during backward
     for i in range(config.n_layer):
-        x, bcache = dual_block_forward(x, params, f"blocks.{i}.", config.n_head, graph_context)
+        x, bcache = dual_block_forward(x, params, f"blocks.{i}.", config.n_head,
+                                        graph_context, drop_p=drop_p, rng=rng)
         block_caches.append(bcache)
 
     x, lnf_cache = layernorm_forward(x, params["ln_f.gamma"], params["ln_f.beta"])

@@ -13,9 +13,12 @@ from gpt.nn.linear import linear_backward, linear_forward
 from gpt.nn.ops import cross_entropy, cross_entropy_backward
 
 
-def gpt_forward(ids, params, config: GPTConfig, targets=None):
+def gpt_forward(ids, params, config: GPTConfig, targets=None, drop_p=0.0, rng=None):
     """ids: (B, T) int. If targets provided, also returns loss.
        Returns (logits, loss_or_None, cache).
+
+       drop_p + rng: dropout is applied during training only. Pass rng=None
+       (default) or drop_p=0 for a deterministic eval/inference pass.
     """
     B, T = ids.shape
     assert T <= config.ctx, f"sequence length {T} > ctx {config.ctx}"
@@ -26,7 +29,8 @@ def gpt_forward(ids, params, config: GPTConfig, targets=None):
 
     block_caches = []
     for i in range(config.n_layer):
-        x, bcache = block_forward(x, params, f"blocks.{i}.", config.n_head)
+        x, bcache = block_forward(x, params, f"blocks.{i}.", config.n_head,
+                                  drop_p=drop_p, rng=rng)
         block_caches.append(bcache)
 
     x, lnf_cache = layernorm_forward(x, params["ln_f.gamma"], params["ln_f.beta"])

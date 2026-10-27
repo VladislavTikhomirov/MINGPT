@@ -91,6 +91,8 @@ def main():
     ap.add_argument("--n-head", type=int, default=None)
     ap.add_argument("--d-model", type=int, default=None)
     ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--drop-p", type=float, default=None,
+                    help="dropout probability on attention + residuals during training")
     args = ap.parse_args()
 
     corpus = Path(args.corpus)
@@ -109,6 +111,7 @@ def main():
     if args.n_head is not None: cfg.n_head = args.n_head
     if args.d_model is not None: cfg.d_model = args.d_model
     if args.lr is not None: cfg.lr = args.lr
+    if args.drop_p is not None: cfg.drop_p = args.drop_p
 
     run_dir = Path(args.run_dir or f"runs/{time.strftime('%Y%m%d-%H%M%S')}")
     logger = RunLogger(run_dir)
@@ -125,6 +128,7 @@ def main():
                       eps=cfg.eps, weight_decay=cfg.weight_decay)
 
     loader = BatchLoader(args.data_stem, ctx=cfg.ctx, batch_size=cfg.batch_size, seed=cfg.seed)
+    drop_rng = np.random.default_rng(cfg.seed + 1)  # dedicated rng for dropout masks
 
     # optional: overfit a single fixed batch to sanity-check backprop
     fixed_batch = loader.get_batch("train") if args.overfit else None
@@ -133,7 +137,8 @@ def main():
     for step in range(cfg.max_steps + 1):
         x, y = fixed_batch if fixed_batch is not None else loader.get_batch("train")
 
-        _, loss, cache = gpt_forward(x, params, cfg, targets=y)
+        _, loss, cache = gpt_forward(x, params, cfg, targets=y,
+                                      drop_p=cfg.drop_p, rng=drop_rng)
         grads = gpt_backward(cache, params, cfg)
         grad_norm = clip_grads_(grads, cfg.grad_clip)
 
