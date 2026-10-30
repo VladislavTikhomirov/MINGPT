@@ -205,3 +205,6 @@ Desktop.ini
 
 #Not ready yet
 attention_memory_selectivity_source/
+
+# Archived old runs
+runs/_archive/
